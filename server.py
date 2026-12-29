@@ -28,8 +28,11 @@ def match_questions(questions: list[str]) -> list[dict]:
     item. For each question it returns a verdict:
     REUSE = an approved answer already covers this,
     PARTIAL = an approved answer is close, a person must check it,
-    GAP = nothing approved exists, do not write an answer for it.
+    GAP = no approved answer uses similar words.
     Use get_answer with the answer_id to read the approved answer.
+    This tool compares words, not meaning. So for every GAP or PARTIAL,
+    call list_answers before you report it.
+    Never write an answer yourself, whatever the verdict.
     """
     if not questions:
         raise ToolError("No questions given. Send at least one question from the tender.")
@@ -52,6 +55,27 @@ def match_questions(questions: list[str]) -> list[dict]:
             "team": item["owner"],
         }
         for item in requirements
+    ]
+
+
+@mcp.tool
+def list_answers() -> list[dict]:
+    """List every approved answer: its ID, title, subject tags and owning team.
+
+    Use this after match_questions returns GAP or PARTIAL. The matcher misses
+    answers that cover the same subject in different words. Read the titles
+    and tags. If one looks like it covers the question, read it with
+    get_answer and report it as POSSIBLE, which means a person must confirm it.
+    Never report a POSSIBLE answer as covered, and never write a new answer.
+    """
+    return [
+        {
+            "id": answer["id"],
+            "title": answer["title"],
+            "tags": answer["tags"],
+            "team": answer["owner"],
+        }
+        for answer in LIBRARY["answers"]
     ]
 
 

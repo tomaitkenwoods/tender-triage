@@ -81,7 +81,7 @@ def match_questions(questions: list[str]) -> list[dict]:
             "verdict": item["status"],
             "answer_id": item["best_match_id"],
             "answer_title": item["best_match_title"],
-            "team": item["owner"],
+            "team": next((a["owner"] for a in LIBRARY["answers"] if a["id"] == item["best_match_id"]), item["owner"]),
         }
         for item in requirements
     ]

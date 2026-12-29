@@ -13,6 +13,7 @@ LIBRARY = json.loads(
 )
 TENDER_FOLDER = Path(__file__).parent / "tenders"
 PART_SIZE = 20000
+PASS_FAIL = re.compile(r"pass\s*/\s*fail", re.IGNORECASE)
 
 
 def load_tender(file_name):
@@ -52,12 +53,14 @@ def match_questions(questions: list[str]) -> list[dict]:
 
     Give it the questions exactly as they are written in the tender, one per
     item. For each question it returns a verdict:
-    REUSE = an approved answer already covers this,
+    REUSE = an approved answer is on the same subject,
     PARTIAL = an approved answer is close, a person must check it,
     GAP = no approved answer uses similar words.
-    Use get_answer with the answer_id to read the approved answer.
-    This tool compares words, not meaning. So for every GAP or PARTIAL,
-    call list_answers before you report it.
+    This tool compares words, not meaning, so no verdict is final.
+    For every REUSE and PARTIAL, read the answer with get_answer and check
+    it covers every part of the question. Report anything that is missing,
+    and say so plainly if the answer is on the wrong subject.
+    For every GAP or PARTIAL, call list_answers before you report it.
     Never write an answer yourself, whatever the verdict.
     """
     if not questions:
@@ -142,12 +145,16 @@ def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
     found = false means it is not: closest_text shows the nearest real line,
     so correct the question to match the document or drop it.
     Never triage a question that is not found.
+    pass_fail = true means the document marks the question Pass/Fail. One
+    failed Pass/Fail question disqualifies the whole bid, so always report
+    those first. pass_fail = null means the tool could not tell: check it.
     """
     if not questions:
         raise ToolError("No questions given. Send at least one question to check.")
     document = load_tender(file_name)
     document_text = simplify(document.text)
     lines = [line for line in document.text.splitlines() if line.strip()]
+    simple_lines = [(simplify(line), line) for line in lines]
 
     results = []
     for position, question in enumerate(questions, start=1):
@@ -156,10 +163,21 @@ def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
             raise ToolError(f"Question {position} is empty. Send the full text of each question.")
         found = wording in document_text
         closest = None
-        if not found:
+        pass_fail = None
+        if found:
+            for simple_line, original_line in simple_lines:
+                if wording in simple_line:
+                    pass_fail = bool(PASS_FAIL.search(original_line))
+                    break
+        else:
             nearest = difflib.get_close_matches(question, lines, n=1, cutoff=0.5)
             closest = nearest[0] if nearest else None
-        results.append({"question": question, "found": found, "closest_text": closest})
+        results.append({
+            "question": question,
+            "found": found,
+            "pass_fail": pass_fail,
+            "closest_text": closest,
+        })
     return results
 
 

@@ -78,3 +78,5 @@ triage_output.json
 
 # Unseen-file test documents, also third party and not redistributed.
 real/unseen/docs/
+tenders/*
+!tenders/sample_itt.md

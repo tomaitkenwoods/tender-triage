@@ -13,7 +13,7 @@ LIBRARY = json.loads(
 )
 TENDER_FOLDER = Path(__file__).parent / "tenders"
 PART_SIZE = 20000
-PASS_FAIL = re.compile(r"pass\s*/\s*fail", re.IGNORECASE)
+PASS_FAIL = re.compile(r"pass\s*(/|or)\s*fail", re.IGNORECASE)
 
 
 def load_tender(file_name):
@@ -114,10 +114,13 @@ def read_tender(file_name: str, part: int = 1) -> dict:
 
     Give the file name only, e.g. sample_itt.md. Long documents come back in
     parts: if parts is more than 1, call again with part=2, then part=3, until
-    you have read them all. document_type says what the file is:
-    QUESTION_SET = it contains questions to answer,
-    CONTRACT = terms and conditions, do not take questions from it,
-    INFORMATION = background reading, do not take questions from it.
+    you have read them all. document_type is a guess made from word patterns:
+    QUESTION_SET = it looks like questions to answer,
+    CONTRACT = it looks like terms and conditions,
+    INFORMATION = it looks like background reading.
+    The guess is often wrong on real tenders, so never skip a document because
+    of it. Read every part and judge for yourself whether a bidder has to
+    answer anything. If nothing needs an answer, say so.
     After you list the questions, check them with verify_questions.
     """
     document = load_tender(file_name)
@@ -136,23 +139,61 @@ def read_tender(file_name: str, part: int = 1) -> dict:
     }
 
 
+SCORED = re.compile(r"\bscored\b|\d\s*%|\d\s*(marks|points)\b", re.IGNORECASE)
+MAX_PIECES = 3
+MAX_GAP = 250
+
+
+def found_in_pieces(words, document_text):
+    """True if the words are all in the document, in order, in up to 3 pieces.
+
+    Tables and page breaks in PDFs push other text into the middle of a
+    question. This looks for the question as a few pieces close together.
+    """
+    position = None
+    start_word = 0
+    for piece_number in range(MAX_PIECES):
+        smallest = 3 if piece_number == 0 else 2
+        match = None
+        for end_word in range(len(words), start_word + smallest - 1, -1):
+            piece = " " + " ".join(words[start_word:end_word]) + " "
+            if position is None:
+                place = document_text.find(piece)
+            else:
+                place = document_text.find(piece, position, position + MAX_GAP + len(piece))
+            if place != -1:
+                match = (end_word, place + len(piece) - 1)
+                break
+        if match is None:
+            return False
+        start_word, position = match
+        if start_word == len(words):
+            return True
+    return False
+
+
 @mcp.tool
 def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
     """Check that each question really appears in the tender document.
 
     Call this after read_tender and before match_questions. Give the questions
     as you found them. found = true means the wording is in the document.
-    found = false means it is not: closest_text shows the nearest real line,
-    so correct the question to match the document or drop it.
+    in_pieces = true means it was found broken up by a table or a page break,
+    so read that part of the document again to be sure it is one question.
+    found = false means it is not there: closest_text shows the nearest real
+    line, so correct the question to match the document or drop it.
     Never triage a question that is not found.
-    pass_fail = true means the document marks the question Pass/Fail. One
-    failed Pass/Fail question disqualifies the whole bid, so always report
-    those first. pass_fail = null means the tool could not tell: check it.
+    pass_fail = true means the question's own line says Pass/Fail. One failed
+    Pass/Fail question disqualifies the whole bid, so always report those
+    first. pass_fail = false means its line shows a score or weighting
+    instead. pass_fail = null means the line says neither: real tenders often
+    mark a whole section Pass/Fail in a heading or a nearby sentence, so check
+    the document before you report it.
     """
     if not questions:
         raise ToolError("No questions given. Send at least one question to check.")
     document = load_tender(file_name)
-    document_text = simplify(document.text)
+    document_text = " " + simplify(document.text) + " "
     lines = [line for line in document.text.splitlines() if line.strip()]
     simple_lines = [(simplify(line), line) for line in lines]
 
@@ -161,13 +202,20 @@ def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
         wording = simplify(question)
         if not wording:
             raise ToolError(f"Question {position} is empty. Send the full text of each question.")
-        found = wording in document_text
+        found = f" {wording} " in document_text
+        in_pieces = False
+        if not found:
+            in_pieces = found_in_pieces(wording.split(), document_text)
+            found = in_pieces
         closest = None
         pass_fail = None
         if found:
             for simple_line, original_line in simple_lines:
                 if wording in simple_line:
-                    pass_fail = bool(PASS_FAIL.search(original_line))
+                    if PASS_FAIL.search(original_line):
+                        pass_fail = True
+                    elif SCORED.search(original_line):
+                        pass_fail = False
                     break
         else:
             nearest = difflib.get_close_matches(question, lines, n=1, cutoff=0.5)
@@ -175,6 +223,7 @@ def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
         results.append({
             "question": question,
             "found": found,
+            "in_pieces": in_pieces,
             "pass_fail": pass_fail,
             "closest_text": closest,
         })

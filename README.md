@@ -21,6 +21,10 @@ slow part. The slow part is:
 
 This tool does that sorting for you.
 
+It runs two ways: as a command you type, or inside Claude as an MCP server
+(a set of tools Claude can call). The second way reads far more real tenders.
+See [Use it inside Claude](#use-it-inside-claude).
+
 ## What you get
 
 Every question in the tender comes back with one of three labels:
@@ -57,7 +61,7 @@ The full version is in [triage_report.md](triage_report.md).
 You need Python 3. There is nothing else to install for the sample.
 
 ```bash
-git clone https://github.com/tomydabest-sys/tender-triage.git
+git clone https://github.com/tomaitkenwoods/tender-triage.git
 cd tender-triage
 python3 tender_triage.py sample_itt.md answer_library.json
 python3 report_html.py triage_output.json
@@ -97,6 +101,78 @@ lincs_journey.pdf: CONTRACT — not a question set, nothing to triage.
 Give it the document that only lists the questions by title, and it tells you
 to go and find the one that actually asks them.
 
+## Use it inside Claude
+
+`server.py` is an MCP server. MCP (Model Context Protocol) is the standard way
+to give Claude tools it can call. Once connected, you type "Triage the tender
+sample_itt.md" and Claude does the reading while the server does the checking.
+
+The split is deliberate. **Claude reads, the server judges.**
+
+- Claude is good at reading a messy document and saying what the questions
+  are. It is also able to invent a question that was never asked.
+- Code can't read a messy document, but it never invents anything. So every
+  question Claude lists is checked against the document by code, and every
+  answer comes word for word from the library.
+
+| Tool | What it does |
+|---|---|
+| `read_tender` | Opens a file from the `tenders` folder and hands Claude the text, in parts if it is long |
+| `verify_questions` | Checks each question Claude listed really is in the document, and whether its line says Pass/Fail |
+| `match_questions` | Compares the questions with the answer library: REUSE, PARTIAL or GAP |
+| `list_answers` | Lists every answer by title, so Claude can spot one that covers a question in different words |
+| `get_answer` | Returns one approved answer in full, so Claude can check it covers every part of the question |
+
+The tools never write an answer, and their instructions tell Claude not to
+write one either.
+
+### Set it up
+
+You need Python 3 and the Claude desktop app.
+
+1. Install the three packages:
+
+   ```bash
+   pip install -r requirements.txt
+   ```
+
+2. Check the server starts and lists five tools:
+
+   ```bash
+   python -m fastmcp.cli list --command "python server.py"
+   ```
+
+   On a Mac, type `python3` in place of `python` both times.
+
+3. In Claude, open Settings, then Developer, then Edit Config. That opens
+   `claude_desktop_config.json`. Add this block, with the two paths changed to
+   where Python and this folder are on your computer:
+
+   ```json
+   {
+     "mcpServers": {
+       "tender-triage": {
+         "command": "C:\\path\\to\\python.exe",
+         "args": ["C:\\path\\to\\tender-triage\\server.py"]
+       }
+     }
+   }
+   ```
+
+   On Windows every backslash in a path is typed twice. On a Mac the paths
+   look like `/usr/bin/python3` and `/Users/you/tender-triage/server.py`. If
+   the file already has settings in it, add the `mcpServers` part inside the
+   outer brackets and leave the rest alone.
+
+4. Quit Claude completely and open it again. On Windows, closing the window is
+   not enough: right-click the Claude icon in the system tray and choose Quit.
+
+5. Start a new chat and type: `Triage the tender sample_itt.md`
+
+To use your own tender, put the file in the `tenders` folder. The server only
+opens files in that folder. Anything you put there stays on your computer:
+git is set to ignore every file in it except the sample.
+
 ## How it decides
 
 There's no AI here, just careful word matching. Four rules stop it being
@@ -131,7 +207,8 @@ didn't need to look at.
 
 ![Three results. Reuse calls it gets right: 73% in the first version, 95% now. Real gaps it reports: 38% before, 92% now. Real questions it finds in tender files it had never seen: 44%, 55 of 125, with none found in 7 of the 10 files.](images/before-after.svg)
 
-There are three separate tests. The third is the one that matters most.
+There are four separate tests. The third and fourth matter most: they use
+real tender files the tool had never seen.
 
 **Test 1: does it match questions to the right answers?**
 Checked against 35 labelled questions in the sample tender.
@@ -183,6 +260,31 @@ rows with no number, which is how most of the small-council tenders in this
 batch were written. When it does report a question it is nearly always a real
 one, and it does not make questions up.
 
+**Test 4: the same twelve unseen files, read by Claude through the server.**
+The same files and the same answer key as test 3. Each file was given to
+Claude Sonnet 5.6 in a fresh chat with only the server's tools: the file itself
+was not attached. Claude was asked to list every question or item a bidder has
+to answer or supply and to check the list with the tools. Four pass marks were
+written down before the first run.
+
+| Measure | Test 3 (the command) | Pass mark | Test 4 (Claude and the server) |
+|---|---|---|---|
+| Real questions found | 44% (55/125) | 80% | 97% (121/125) |
+| Average per document | 22% | | 99% |
+| Documents where it found every question | 1 of 10 | | 9 of 10 |
+| Documents where it found none | 7 of 10 | 2 or fewer | 0 of 10 |
+| Invented questions that got past the check | | None | None found |
+| Lines listed from the two files with no questions | 0 | None | 24 from one file. Failed |
+
+Three of the four pass marks were met. The fourth failed: from a request for
+quotation whose questions are in a separate form, Claude listed 24 things the
+document asks a bidder to send, and said the real questions were in the other
+file. The four questions marked as missed were listed without the reference
+numbers the scoring rule looks for.
+
+What this shows: reading is the part Claude is good at. Plain sentences,
+headings and unnumbered rows, which the command mostly misses, were found.
+
 [CALIBRATION.md](CALIBRATION.md) covers the four times a figure on this page
 turned out to be wrong, what caused each, and what fixed it, and part 5 gives
 the unseen-file test in full.
@@ -205,6 +307,42 @@ the unseen-file test in full.
 - **Two files are sorted wrongly.** Both are information documents it calls
   question sets. It then finds no questions in them, so the cost is a wasted
   look.
+- **Test 4 was run after one round of fixes.** A first run on these files
+  showed three faults in the server: it told Claude to skip three files that
+  did contain questions, it reported real questions as not found when a table
+  had split them, and it reported whole Pass/Fail sections as not Pass/Fail. Those were fixed and the test was run again. So test 4 is not an
+  unseen result in the way test 3 is.
+- **Test 4 is one run per file, on one model.** Claude does not give the same
+  answer twice. One file scored 0 of 5 on one run and 5 of 5 on another,
+  because Claude had cut the questions into fragments the first time.
+- **Test 4 lists far more than the answer key.** Claude gave 412 lines for the
+  125 questions. The rest are form fields such as name and address, the
+  sub-points of a question, declarations and documents to enclose. Nobody has
+  checked those lines one by one.
+- **Test 4's chats are not in this repo.** They quote the tender files, which
+  belong to other organisations. The scoring is the same rule as test 3,
+  applied to the text of each chat by a script, then read by hand.
+- **The split-question rule was tightened after test 4.** The eight split
+  questions it found are still found, checked by code. The chats were not run
+  again.
+- **"None found" is a spot check.** The listed lines were compared with the
+  documents by a script and by reading. The exact wording Claude sent to the
+  check was not recorded.
+- **The check proves wording, not completeness.** `verify_questions` confirms
+  that a question Claude listed is in the document. It cannot tell whether
+  Claude missed one.
+- **A question with a short stretch left out can pass the check.** To cope
+  with tables, the check accepts a question found in up to three pieces no
+  more than 80 characters apart, and marks it `in_pieces`. Two short
+  neighbouring questions run together can get through that way.
+- **Pass/Fail is only read from the question's own line.** Real tenders often
+  put it in a section heading. The tool then answers "can't tell" and leaves
+  it to Claude to check.
+- **The matching still compares words, not meaning.** On the sample tender it
+  calls two Pass/Fail questions matched when the answer is on the wrong
+  subject or lacks the key fact (4.1 and 5.3). Claude is told to read every
+  matched answer and say what is missing. In the one test run since that
+  instruction was added, it caught both.
 - **Test 1 is small and made up.** One invented tender, with the sample answers
   written by the same person. It has not been scored against a real answer
   bank, because those are private.
@@ -220,7 +358,7 @@ the unseen-file test in full.
 python3 tender_triage.py sample_itt.md answer_library.json
 python3 evaluate.py triage_output.json gold_labels.json     # test 1, fitted
 python3 calibrate.py                                        # test 1, held out
-python3 -m unittest discover tests                          # checks the figures on this page
+python3 -m unittest discover tests                          # checks the figures on this page and the five server tools
 ```
 
 Tests 2 and 3 need the real files. Download them by hand from the links in
@@ -240,17 +378,24 @@ what to test it against. The model wrote the code. I checked the 35 sample label
 real files in tests 2 and 3 were made with Claude by reading each document in
 full, and for test 3 before the tool was run.
 
+The MCP server was built in December 2026, one step at a time, in conversation
+with Claude. Claude wrote each piece and explained it. I added it to the file,
+ran it, and tested it in fresh chats before the next step. Claude wrote the
+automated tests for the server and scored test 4.
+
 ## What's in the box
 
 | File | What it is |
 |---|---|
 | `tender_triage.py` | The main tool. Sends questions to teams, matches them to answers, writes the report |
 | `ingest.py` | Opens the document, checks it's a question set, pulls out the questions |
+| `server.py` | The MCP server: the five tools Claude calls |
+| `tenders/` | Where the server looks for tender files. Only the sample is kept in git |
 | `report_html.py` | Turns the results into a web page |
 | `evaluate.py` | Test 1: scores the matching (fitted) |
 | `calibrate.py` | Test 1: chooses the settings and scores them held out |
 | `evaluate_ingest.py` | Test 2: scores the document reading (needs the real files) |
-| `tests/` | Checks that fail if a figure on this page stops being true |
+| `tests/` | Checks that fail if a figure on this page stops being true, or if a server tool changes what it returns |
 | `sample_itt.md` | The made-up sample tender. ITT stands for Invitation to Tender |
 | `answer_library.json` | 18 sample past answers |
 | `gold_labels.json` | The 35 labels for test 1 |
@@ -260,4 +405,4 @@ full, and for test 3 before the tool was run.
 | `triage_report.md`, `triage_report.html` | The sample report |
 | `CALIBRATION.md` | How each figure was measured, and the four times one was wrong |
 | `images/` | The pictures on this page |
-| `requirements.txt` | The two packages needed for PDF and Word files |
+| `requirements.txt` | The two packages needed for PDF and Word files, and the one for the server |

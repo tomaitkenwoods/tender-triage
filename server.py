@@ -141,7 +141,7 @@ def read_tender(file_name: str, part: int = 1) -> dict:
 
 SCORED = re.compile(r"\bscored\b|\d\s*%|\d\s*(marks|points)\b", re.IGNORECASE)
 MAX_PIECES = 3
-MAX_GAP = 250
+MAX_GAP = 80
 
 
 def found_in_pieces(words, document_text):
@@ -153,7 +153,7 @@ def found_in_pieces(words, document_text):
     position = None
     start_word = 0
     for piece_number in range(MAX_PIECES):
-        smallest = 3 if piece_number == 0 else 2
+        smallest = 3
         match = None
         for end_word in range(len(words), start_word + smallest - 1, -1):
             piece = " " + " ".join(words[start_word:end_word]) + " "

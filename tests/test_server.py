@@ -1,5 +1,5 @@
 """
-Checks on the five MCP tools in server.py. Run from the repository root:
+Checks on the six MCP tools in server.py. Run from the repository root:
 
     python -m unittest discover tests
 
@@ -38,6 +38,30 @@ def call(tool, **arguments):
     return asyncio.run(run())
 
 
+def sample_rows():
+    """One bid pack row per sample question, judged the way the word matcher does."""
+    rows = []
+    for line in (ROOT / "sample_itt.md").read_text(encoding="utf-8").splitlines():
+        reference, _, rest = line.partition(" ")
+        if not (reference.count(".") == 1 and reference.replace(".", "").isdigit()):
+            continue
+        question, _, bracket = rest.strip().rpartition(" (")
+        row = {"reference": reference, "question": question}
+        for part in bracket.rstrip(")").split(","):
+            words = part.split()
+            if part.strip().startswith("Weighted"):
+                row["weighting"] = int(words[1].rstrip("%"))
+            if part.strip().startswith("max"):
+                row["word_limit"] = int(words[1])
+        rows.append(row)
+    verdicts = call("match_questions", questions=[row["question"] for row in rows])
+    for row, verdict in zip(rows, verdicts):
+        row["status"] = verdict["verdict"]
+        if verdict["answer_id"]:
+            row["answer_id"] = verdict["answer_id"]
+    return rows
+
+
 def sample_questions():
     """The 35 questions in the sample tender, without their reference numbers."""
     questions = []
@@ -65,12 +89,12 @@ defined by IR35?
 
 
 class ToolList(unittest.TestCase):
-    def test_server_offers_exactly_five_tools(self):
+    def test_server_offers_exactly_six_tools(self):
         async def names():
             async with Client(server.mcp) as client:
                 return sorted(tool.name for tool in await client.list_tools())
         self.assertEqual(asyncio.run(names()), [
-            "get_answer", "list_answers", "match_questions",
+            "build_bid_pack", "get_answer", "list_answers", "match_questions",
             "read_tender", "verify_questions",
         ])
 
@@ -219,6 +243,99 @@ class VerifyingAwkwardDocuments(unittest.TestCase):
         with self.assertRaises(ToolError) as error:
             call("read_tender", file_name="prices.xlsx")
         self.assertIn("not a supported type", str(error.exception))
+
+
+class BuildingTheBidPack(unittest.TestCase):
+    """The pack is written to a temporary folder, never into the project."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.real_folder = server.PACK_FOLDER
+        server.PACK_FOLDER = cls.folder
+        cls.rows = sample_rows()
+        cls.result = call("build_bid_pack", file_name="sample_itt.md", rows=cls.rows)
+
+    @classmethod
+    def tearDownClass(cls):
+        server.PACK_FOLDER = cls.real_folder
+        shutil.rmtree(cls.folder)
+
+    def build(self, rows):
+        return call("build_bid_pack", file_name="sample_itt.md", rows=rows)
+
+    def changed(self, position, **changes):
+        rows = [dict(row) for row in self.rows]
+        rows[position].update(changes)
+        return rows
+
+    def test_writes_both_files(self):
+        pack = self.folder / "sample_itt"
+        self.assertTrue((pack / "tracker.xlsx").is_file())
+        self.assertTrue((pack / "draft_response.docx").is_file())
+
+    def test_adds_up_the_marks(self):
+        self.assertEqual(self.result["questions"], 35)
+        self.assertEqual(self.result["marks_with_a_weighting"], 100)
+        covered = sum(row["weighting"] for row in self.rows
+                      if row["status"] == "REUSE" and "weighting" in row)
+        self.assertEqual(self.result["marks_covered_by_approved_answers"], covered)
+        self.assertEqual(self.result["warnings"], [])
+
+    def test_reads_pass_fail_from_the_document_even_if_the_row_omits_it(self):
+        self.assertEqual(self.result["pass_fail_questions"], 10)
+
+    def test_lists_pass_fail_questions_that_are_not_covered(self):
+        at_risk = {item["ref"] for item in self.result["pass_fail_at_risk"]}
+        expected = {row["reference"] for row in self.rows
+                    if "weighting" not in row and row["status"] != "REUSE"}
+        self.assertEqual(at_risk, expected)
+
+    def test_tracker_has_one_row_per_question_in_document_order(self):
+        from openpyxl import load_workbook
+        sheet = load_workbook(self.folder / "sample_itt" / "tracker.xlsx")["Tracker"]
+        references = [row[0] for row in sheet.iter_rows(min_row=2, values_only=True)]
+        self.assertEqual(references, [row["reference"] for row in self.rows])
+
+    def test_draft_pastes_approved_answers_word_for_word(self):
+        from docx import Document
+        paragraphs = {p.text for p in Document(self.folder / "sample_itt" / "draft_response.docx").paragraphs}
+        used = {row["answer_id"] for row in self.rows if row.get("answer_id")}
+        for answer in server.LIBRARY["answers"]:
+            if answer["id"] in used:
+                self.assertIn(answer["text"], paragraphs)
+
+    def test_same_rows_give_the_same_result(self):
+        self.assertEqual(self.build(self.rows), self.result)
+
+    def test_flags_an_answer_longer_than_the_word_limit(self):
+        position = next(i for i, row in enumerate(self.rows) if row.get("answer_id"))
+        result = self.build(self.changed(position, word_limit=5))
+        self.assertTrue(any("over the word limit" in warning for warning in result["warnings"]))
+
+    def test_warns_when_weightings_do_not_add_up_to_100(self):
+        position = next(i for i, row in enumerate(self.rows) if "weighting" in row)
+        result = self.build(self.changed(position, weighting=50))
+        self.assertTrue(any("not 100%" in warning for warning in result["warnings"]))
+
+    def test_refuses_rows_it_cannot_stand_behind_and_names_each_one(self):
+        rows = [dict(row) for row in self.rows[:4]]
+        rows[0]["question"] = "Describe your plan for delivering social value in the local area"
+        rows[1].update(status="REUSE", answer_id="A-SEC-99")
+        rows[2].update(status="GAP", answer_id="A-SEC-01")
+        rows[3]["status"] = "COVERED"
+        with self.assertRaises(ToolError) as error:
+            self.build(rows)
+        message = str(error.exception)
+        self.assertIn("Nothing was written", message)
+        for reference in ("1.1", "1.2", "1.3", "1.4"):
+            self.assertIn(reference + ":", message)
+
+    def test_refuses_no_rows_and_files_outside_the_tenders_folder(self):
+        with self.assertRaises(ToolError):
+            self.build([])
+        with self.assertRaises(ToolError):
+            call("build_bid_pack", file_name="../server.py", rows=self.rows[:1])
 
 
 if __name__ == "__main__":

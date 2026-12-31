@@ -22,8 +22,9 @@ slow part. The slow part is:
 This tool does that sorting for you.
 
 It runs two ways: as a command you type, or inside Claude as an MCP server
-(a set of tools Claude can call). The second way reads far more real tenders.
-See [Use it inside Claude](#use-it-inside-claude).
+(a set of tools Claude can call). The second way reads far more real tenders,
+checks them against the company's own facts, and writes a tracker and a draft
+response to work from. See [Use it inside Claude](#use-it-inside-claude).
 
 ## What you get
 
@@ -122,21 +123,73 @@ The split is deliberate. **Claude reads, the server judges.**
 | `match_questions` | Compares the questions with the answer library: REUSE, PARTIAL or GAP |
 | `list_answers` | Lists every answer by title, so Claude can spot one that covers a question in different words |
 | `get_answer` | Returns one approved answer in full, so Claude can check it covers every part of the question |
+| `list_facts` | Lists the facts on record about the company: certificates, insurance levels, turnover, policies |
+| `check_requirements` | Compares each hard requirement in the tender with the fact on record: amounts, dates, held or not held |
+| `build_bid_pack` | Checks every row, then writes the tracker spreadsheet and the draft response |
 
 The tools never write an answer, and their instructions tell Claude not to
 write one either.
+
+### What it adds to a chat on its own
+
+You can upload a tender to any AI chat and ask what the questions are. Three
+things here are what a chat on its own doesn't give you.
+
+**A file to work from.** `build_bid_pack` writes two files into
+`packs/<tender name>/`:
+
+- `tracker.xlsx` has a summary sheet (marks covered, every Pass/Fail question
+  at risk, every company fact problem) and one row per question: Pass/Fail,
+  weighting, word limit, status, the matched answer, the team that owns it,
+  what is still missing, the fact check, and a column to tick when done.
+- `draft_response.docx` has each question with its approved answer pasted
+  word for word, the company facts that belong to it, and every gap marked
+  "TO WRITE" with its owner.
+
+Nothing is written unless every question and requirement is found in the
+document and every answer ID is real. One bad row stops the whole pack, and
+Claude is told which row to fix.
+
+**The counting is done by code.** Words against word limits, weightings added
+up, money amounts and dates compared. These are the things a language model
+gets wrong without noticing.
+
+**The company's own facts.** `company_facts.json` holds what is true about the
+company, each with a source, an owner and an expiry date where it has one.
+`check_requirements` compares each hard requirement with the matching fact:
+
+| Outcome | Meaning |
+|---|---|
+| MEETS | The fact on record satisfies it |
+| FAILS | Not held, or the amount on record is too low |
+| EXPIRES | Held now, but it runs out before the date needed |
+| NO_RECORD | Nothing on record, so a person must supply it |
+| CHECK | The tool could not compare, for example the amount sent is not in the quoted wording |
+| NOT_IN_DOCUMENT | The wording is not in the tender |
+
+On the sample tender, with the sample facts:
+
+```
+1.1  EXPIRES  Cyber Essentials Plus: On record until 31 October 2026.
+              The tender needs it on 14 November 2026.
+4.1  FAILS    All personal data processed in the United Kingdom: On record
+              as not held. The service desk platform is hosted in Ireland.
+```
+
+The sample facts are made up, like the sample company, and were written so
+that each outcome appears. Replace the file with your own.
 
 ### Set it up
 
 You need Python 3 and the Claude desktop app.
 
-1. Install the three packages:
+1. Install the four packages:
 
    ```bash
    pip install -r requirements.txt
    ```
 
-2. Check the server starts and lists five tools:
+2. Check the server starts and lists eight tools:
 
    ```bash
    python -m fastmcp.cli list --command "python server.py"
@@ -167,7 +220,13 @@ You need Python 3 and the Claude desktop app.
 4. Quit Claude completely and open it again. On Windows, closing the window is
    not enough: right-click the Claude icon in the system tray and choose Quit.
 
-5. Start a new chat and type: `Triage the tender sample_itt.md`
+5. Start a new chat and type one of these:
+
+   ```
+   Triage the tender sample_itt.md
+   Check the tender sample_itt.md against our company facts.
+   Triage the tender sample_itt.md, check it against our company facts, and build the bid pack.
+   ```
 
 To use your own tender, put the file in the `tenders` folder. The server only
 opens files in that folder. Anything you put there stays on your computer:
@@ -285,6 +344,31 @@ numbers the scoring rule looks for.
 What this shows: reading is the part Claude is good at. Plain sentences,
 headings and unnumbered rows, which the command mostly misses, were found.
 
+**The bid pack and the company facts check.**
+These are newer and less tested. Each was run once in a fresh chat on the
+sample tender, with Claude Sonnet 5.6 and only the server's tools, against
+pass marks written down first.
+
+| Run | Pass marks met |
+|---|---|
+| Bid pack | 5 of 6. The sixth, "written within two attempts", could not be seen from the chat |
+| Company facts check | 5 of 5 |
+| Bid pack with company facts | 5 of 5 |
+
+In both bid pack runs, all 35 rows of the tracker matched the document word
+for word, with the right 10 Pass/Fail questions and weightings adding up to
+100.
+
+Claude was stricter than the word matching. The matching calls 64 of the 100
+marks covered. Claude, after reading each answer, called 38 covered in one run
+and 35 in the other. For example, two Pass/Fail questions ask for certificate
+numbers, and the matching counts them as answered by an answer that gives no
+numbers.
+
+The facts check has read amounts written as "£5,000,000.00", "£5 million" and
+"£36M" in three of the real tenders, in a code test. It has not been run in a
+chat on a real tender from start to finish.
+
 [CALIBRATION.md](CALIBRATION.md) covers the four times a figure on this page
 turned out to be wrong, what caused each, and what fixed it, and part 5 gives
 the unseen-file test in full.
@@ -341,8 +425,26 @@ the unseen-file test in full.
 - **The matching still compares words, not meaning.** On the sample tender it
   calls two Pass/Fail questions matched when the answer is on the wrong
   subject or lacks the key fact (4.1 and 5.3). Claude is told to read every
-  matched answer and say what is missing. In the one test run since that
+  matched answer and say what is missing. In the three test runs since that
   instruction was added, it caught both.
+- **The bid pack and the facts check have only been run on the sample.** One
+  run each, on a made-up tender, made-up answers and made-up facts written to
+  produce each outcome. No real company's facts have been through it.
+- **Statuses change between runs.** They are Claude's judgement. The same
+  tender gave 38 marks covered in one run and 35 in the next. The tracker
+  keeps the word matching's verdict in its own column so the two can be
+  compared, and every status needs a person to confirm it.
+- **"Covered" only means an approved answer exists.** The sample answers are
+  about 45 words each against limits of up to 1,000, so a covered question
+  would still need most of its answer written.
+- **Claude decides which requirements need a fact.** In one run it asked for a
+  fact on staff vetting, which the facts file does not hold. The tool reported
+  nothing on record, so a Pass/Fail question with an approved answer showed as
+  at risk. That is cautious, and a bid manager may find it flags too much.
+- **Amounts are only cross-checked when the wording has a figure with a pound
+  sign.** "Five million pounds" written in words is not read. Dates are
+  compared with the date Claude sends, which is not checked against the
+  document. Pounds only.
 - **Test 1 is small and made up.** One invented tender, with the sample answers
   written by the same person. It has not been scored against a real answer
   bank, because those are private.
@@ -358,7 +460,7 @@ the unseen-file test in full.
 python3 tender_triage.py sample_itt.md answer_library.json
 python3 evaluate.py triage_output.json gold_labels.json     # test 1, fitted
 python3 calibrate.py                                        # test 1, held out
-python3 -m unittest discover tests                          # checks the figures on this page and the five server tools
+python3 -m unittest discover tests                          # checks the figures on this page and the eight server tools
 ```
 
 Tests 2 and 3 need the real files. Download them by hand from the links in
@@ -379,9 +481,10 @@ real files in tests 2 and 3 were made with Claude by reading each document in
 full, and for test 3 before the tool was run.
 
 The MCP server was built in December 2026, one step at a time, in conversation
-with Claude. Claude wrote each piece and explained it. I added it to the file,
-ran it, and tested it in fresh chats before the next step. Claude wrote the
-automated tests for the server and scored test 4.
+with Claude. Claude wrote each piece and explained it. I added it to the
+project, ran it, and tested it in fresh chats before the next step. Claude
+wrote the automated tests for the server, scored test 4, and checked each bid
+pack against the sample tender.
 
 ## What's in the box
 
@@ -389,7 +492,11 @@ automated tests for the server and scored test 4.
 |---|---|
 | `tender_triage.py` | The main tool. Sends questions to teams, matches them to answers, writes the report |
 | `ingest.py` | Opens the document, checks it's a question set, pulls out the questions |
-| `server.py` | The MCP server: the five tools Claude calls |
+| `server.py` | The MCP server: the eight tools Claude calls |
+| `bid_pack.py` | Adds up the marks and writes the tracker and the draft response |
+| `facts.py` | Compares a requirement with a company fact: amounts, dates, held or not |
+| `company_facts.json` | 12 made-up facts about the sample company |
+| `packs/` | Where bid packs are written. Not kept in git |
 | `tenders/` | Where the server looks for tender files. Only the sample is kept in git |
 | `report_html.py` | Turns the results into a web page |
 | `evaluate.py` | Test 1: scores the matching (fitted) |
@@ -405,4 +512,4 @@ automated tests for the server and scored test 4.
 | `triage_report.md`, `triage_report.html` | The sample report |
 | `CALIBRATION.md` | How each figure was measured, and the four times one was wrong |
 | `images/` | The pictures on this page |
-| `requirements.txt` | The two packages needed for PDF and Word files, and the one for the server |
+| `requirements.txt` | The packages needed for PDF and Word files, the spreadsheet and the server |

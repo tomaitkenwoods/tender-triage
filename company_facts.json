@@ -1,0 +1,110 @@
+{
+  "_note": "Made-up facts for the made-up sample company. Every number, name and address here is invented. Replace this file with your own company's facts.",
+  "facts": [
+    {
+      "id": "F-CERT-01",
+      "name": "Cyber Essentials Plus",
+      "held": true,
+      "detail": "Certificate number SAMPLE-CEP-0001. Certification body: Sample Assessors Ltd.",
+      "expires": "2026-10-31",
+      "source": "Certificate issued November 2025",
+      "owner": "Information Security"
+    },
+    {
+      "id": "F-CERT-02",
+      "name": "ISO 27001:2022",
+      "held": true,
+      "detail": "Certificate number SAMPLE-27001-0001. Issuing body: Sample Certification Ltd. Scope: UK operations.",
+      "expires": "2028-06-30",
+      "source": "Certificate issued July 2025",
+      "owner": "Information Security"
+    },
+    {
+      "id": "F-CERT-03",
+      "name": "ISO 14001",
+      "held": false,
+      "detail": "Not certified. Environmental management follows an internal policy.",
+      "source": "Sustainability lead, September 2026",
+      "owner": "Sustainability"
+    },
+    {
+      "id": "F-CERT-04",
+      "name": "ISO 9001:2015",
+      "held": true,
+      "detail": "Certificate number SAMPLE-9001-0001.",
+      "expires": "2028-03-31",
+      "source": "Certificate issued April 2025",
+      "owner": "Bid Team"
+    },
+    {
+      "id": "F-INS-01",
+      "name": "Public liability insurance",
+      "held": true,
+      "amount": 5000000,
+      "detail": "Each and every claim.",
+      "expires": "2027-03-31",
+      "source": "Insurance schedule 2026/27",
+      "owner": "Commercial"
+    },
+    {
+      "id": "F-INS-02",
+      "name": "Employers' liability insurance",
+      "held": true,
+      "amount": 10000000,
+      "expires": "2027-03-31",
+      "source": "Insurance schedule 2026/27",
+      "owner": "Commercial"
+    },
+    {
+      "id": "F-INS-03",
+      "name": "Professional indemnity insurance",
+      "held": true,
+      "amount": 1000000,
+      "expires": "2027-03-31",
+      "source": "Insurance schedule 2026/27",
+      "owner": "Commercial"
+    },
+    {
+      "id": "F-FIN-01",
+      "name": "Annual turnover",
+      "held": true,
+      "amount": 48000000,
+      "detail": "Year ended 31 March 2026.",
+      "source": "Audited accounts 2025/26",
+      "owner": "Commercial"
+    },
+    {
+      "id": "F-FIN-02",
+      "name": "Audited accounts for the last two financial years",
+      "held": true,
+      "detail": "Years ended 31 March 2025 and 31 March 2026.",
+      "source": "Audited accounts",
+      "owner": "Commercial"
+    },
+    {
+      "id": "F-CO-01",
+      "name": "Company registration and registered office",
+      "held": true,
+      "detail": "Sample Reseller Ltd. Company number 00000000. Registered office: 1 Sample Street, Reading.",
+      "source": "Company register",
+      "owner": "Bid Team"
+    },
+    {
+      "id": "F-POL-01",
+      "name": "Modern slavery statement",
+      "held": true,
+      "detail": "Published at https://example.com/modern-slavery. Approved by the board in June 2026.",
+      "expires": "2027-06-30",
+      "source": "Company website",
+      "owner": "Bid Team"
+    },
+    {
+      "id": "F-DATA-01",
+      "name": "All personal data processed in the United Kingdom",
+      "held": false,
+      "detail": "The service desk platform is hosted in Ireland. All other personal data is processed in the UK.",
+      "source": "Data protection register, August 2026",
+      "owner": "Information Security"
+    }
+  ]
+}

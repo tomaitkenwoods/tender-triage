@@ -6,6 +6,8 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 import bid_pack
+import facts
+from datetime import date
 import ingest
 import tender_triage
 
@@ -338,6 +340,88 @@ def build_bid_pack(file_name: str, rows: list[PackRow]) -> dict:
     except PermissionError:
         raise ToolError("The pack could not be saved. Close tracker.xlsx and draft_response.docx if they are open, then try again.")
     return {"folder": str(folder), "files": ["tracker.xlsx", "draft_response.docx"], **summary}
+
+
+FACTS = json.loads(
+    (Path(__file__).parent / "company_facts.json").read_text(encoding="utf-8")
+)
+OUTCOME_ORDER = ("FAILS", "EXPIRES", "NO_RECORD", "CHECK", "NOT_IN_DOCUMENT", "MEETS")
+
+
+@mcp.tool
+def list_facts() -> list[dict]:
+    """List the facts on record about the company: certificates, insurance, policies.
+
+    Call this before check_requirements, so you know which fact_id goes with
+    which requirement. These are the only company facts you may state. Never
+    give a certificate number, an insurance level, a date or a policy from
+    anywhere else, and never assume one exists.
+    """
+    return FACTS["facts"]
+
+
+class Requirement(BaseModel):
+    """One thing the tender demands of the bidder, matched to a fact on record."""
+    quote: str = Field(description="The requirement, in the document's own wording.")
+    reference: str = Field(default="", description="Its number in the document, e.g. 1.2.")
+    fact_id: str = Field(default="", description="The fact that answers it, e.g. F-INS-01. Empty if no fact on record fits.")
+    amount: float | None = Field(default=None, description="The minimum amount of money demanded, in pounds, as a plain number. Leave out if none.")
+    needed_until: str | None = Field(default=None, description="A date the fact must still be valid on, as YYYY-MM-DD: the submission deadline, or the contract start if the document gives one.")
+
+
+@mcp.tool
+def check_requirements(file_name: str, requirements: list[Requirement]) -> list[dict]:
+    """Check what the tender demands of the company against the facts on record.
+
+    Use this for hard requirements: certifications, insurance levels, turnover,
+    registrations, policies and anything marked MUST, minimum, mandatory or
+    Pass/Fail. Call list_facts first. Send one item per requirement. Copy any
+    amount and date from the document. Never guess them.
+    The tool confirms the wording is in the document, then compares:
+    MEETS = the fact on record satisfies it,
+    FAILS = the fact is not held, or the amount on record is too low,
+    EXPIRES = held now, but it runs out before the date needed,
+    NO_RECORD = nothing on record: a person must supply it,
+    CHECK = the tool could not compare: read the detail,
+    NOT_IN_DOCUMENT = the wording is not in the document: correct it or drop it.
+    Results come back worst first. Report every FAILS, EXPIRES and NO_RECORD
+    before anything else, with the detail as given. Never soften a FAILS.
+    """
+    if not requirements:
+        raise ToolError("No requirements given. Send at least one requirement from the tender.")
+    document_text, simple_lines, lines = prepare_document(file_name)
+    known = {fact["id"]: fact for fact in FACTS["facts"]}
+
+    results = []
+    for position, item in enumerate(requirements, start=1):
+        label = item.reference or f"item {position}"
+        if not simplify(item.quote):
+            raise ToolError(f"The quote in {label} is empty. Send the requirement's wording.")
+        if item.fact_id and item.fact_id not in known:
+            raise ToolError(f"No fact with ID {item.fact_id}. Valid IDs: {', '.join(known)}")
+        needed_until = None
+        if item.needed_until:
+            try:
+                needed_until = date.fromisoformat(item.needed_until)
+            except ValueError:
+                raise ToolError(f"The date in {label} must look like 2027-03-31, not {item.needed_until}.")
+
+        check = check_question(item.quote, document_text, simple_lines, lines)
+        fact = known.get(item.fact_id)
+        if check["found"]:
+            outcome, detail = facts.judge(fact, item.quote, item.amount, needed_until)
+        else:
+            outcome, detail = "NOT_IN_DOCUMENT", f"Nearest real line: {check['closest_text']}"
+        results.append({
+            "reference": item.reference,
+            "quote": item.quote,
+            "outcome": outcome,
+            "detail": detail,
+            "pass_fail": check["pass_fail"],
+            "fact": fact,
+        })
+    results.sort(key=lambda result: OUTCOME_ORDER.index(result["outcome"]))
+    return results
 
 
 if __name__ == "__main__":

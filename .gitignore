@@ -80,3 +80,4 @@ triage_output.json
 real/unseen/docs/
 tenders/*
 !tenders/sample_itt.md
+packs/

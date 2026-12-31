@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import BaseModel, Field
+import bid_pack
 import ingest
 import tender_triage
 
@@ -172,6 +174,45 @@ def found_in_pieces(words, document_text):
     return False
 
 
+def check_question(question, document_text, simple_lines, lines):
+    """Check one question against the document. Used by two tools."""
+    wording = simplify(question)
+    found = f" {wording} " in document_text
+    in_pieces = False
+    if not found:
+        in_pieces = found_in_pieces(wording.split(), document_text)
+        found = in_pieces
+    closest = None
+    pass_fail = None
+    if found:
+        for simple_line, original_line in simple_lines:
+            if wording in simple_line:
+                if PASS_FAIL.search(original_line):
+                    pass_fail = True
+                elif SCORED.search(original_line):
+                    pass_fail = False
+                break
+    else:
+        nearest = difflib.get_close_matches(question, lines, n=1, cutoff=0.5)
+        closest = nearest[0] if nearest else None
+    return {
+        "question": question,
+        "found": found,
+        "in_pieces": in_pieces,
+        "pass_fail": pass_fail,
+        "closest_text": closest,
+    }
+
+
+def prepare_document(file_name):
+    """Load a tender and get its text ready for checking questions against."""
+    document = load_tender(file_name)
+    document_text = " " + simplify(document.text) + " "
+    lines = [line for line in document.text.splitlines() if line.strip()]
+    simple_lines = [(simplify(line), line) for line in lines]
+    return document_text, simple_lines, lines
+
+
 @mcp.tool
 def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
     """Check that each question really appears in the tender document.
@@ -192,42 +233,111 @@ def verify_questions(file_name: str, questions: list[str]) -> list[dict]:
     """
     if not questions:
         raise ToolError("No questions given. Send at least one question to check.")
-    document = load_tender(file_name)
-    document_text = " " + simplify(document.text) + " "
-    lines = [line for line in document.text.splitlines() if line.strip()]
-    simple_lines = [(simplify(line), line) for line in lines]
-
+    document_text, simple_lines, lines = prepare_document(file_name)
     results = []
     for position, question in enumerate(questions, start=1):
-        wording = simplify(question)
-        if not wording:
+        if not simplify(question):
             raise ToolError(f"Question {position} is empty. Send the full text of each question.")
-        found = f" {wording} " in document_text
-        in_pieces = False
-        if not found:
-            in_pieces = found_in_pieces(wording.split(), document_text)
-            found = in_pieces
-        closest = None
-        pass_fail = None
-        if found:
-            for simple_line, original_line in simple_lines:
-                if wording in simple_line:
-                    if PASS_FAIL.search(original_line):
-                        pass_fail = True
-                    elif SCORED.search(original_line):
-                        pass_fail = False
-                    break
-        else:
-            nearest = difflib.get_close_matches(question, lines, n=1, cutoff=0.5)
-            closest = nearest[0] if nearest else None
-        results.append({
-            "question": question,
-            "found": found,
-            "in_pieces": in_pieces,
-            "pass_fail": pass_fail,
-            "closest_text": closest,
-        })
+        results.append(check_question(question, document_text, simple_lines, lines))
     return results
+
+
+PACK_FOLDER = Path(__file__).parent / "packs"
+STATUSES = ("REUSE", "PARTIAL", "GAP")
+
+
+class PackRow(BaseModel):
+    """One question for the bid pack, with your judgement of it."""
+    question: str = Field(description="The question, in the document's own wording.")
+    status: str = Field(description="REUSE, PARTIAL or GAP: your judgement after reading the answer.")
+    reference: str = Field(default="", description="The question's number in the document, e.g. 2.3.")
+    answer_id: str = Field(default="", description="The approved answer you judged, e.g. A-SEC-01. Empty for a GAP.")
+    note: str = Field(default="", description="What the approved answer does not cover, in a few words.")
+    pass_fail: bool = Field(default=False, description="True if the document makes this question Pass/Fail.")
+    weighting: float | None = Field(default=None, description="Percent of the marks, as a number. Leave out if the document gives none.")
+    word_limit: int | None = Field(default=None, description="Maximum words allowed. Leave out if the document gives none.")
+
+
+@mcp.tool
+def build_bid_pack(file_name: str, rows: list[PackRow]) -> dict:
+    """Write the bid pack for a tender: a tracker spreadsheet and a draft response.
+
+    Call this last, after you have verified the questions, matched them and
+    read every answer you are relying on. Send one row per question, in the
+    document's order. status is your final judgement:
+    REUSE = the approved answer covers every part of the question,
+    PARTIAL = an approved answer covers part of it; say what is missing in note,
+    GAP = no approved answer; leave answer_id empty.
+    Copy weighting and word_limit from the document. Never guess them.
+    The tool checks every question is in the document and every answer_id is
+    real. If any are not, nothing is written and it tells you which to fix.
+    It then counts words against limits, adds up the marks and writes two
+    files. Report the folder, the marks covered, every Pass/Fail question at
+    risk and every warning. Never describe the pack as final: a person must
+    confirm each status.
+    """
+    if not rows:
+        raise ToolError("No rows given. Send one row for each question in the tender.")
+    document_text, simple_lines, lines = prepare_document(file_name)
+    answers = {answer["id"]: answer for answer in LIBRARY["answers"]}
+
+    problems = []
+    checks = []
+    for position, row in enumerate(rows, start=1):
+        label = row.reference or f"row {position}"
+        if not simplify(row.question):
+            raise ToolError(f"The question in {label} is empty. Send the full text of each question.")
+        check = check_question(row.question, document_text, simple_lines, lines)
+        checks.append(check)
+        if not check["found"]:
+            problems.append(f"{label}: question not found in the document. Nearest real line: {check['closest_text']}")
+        status = row.status.strip().upper()
+        if status not in STATUSES:
+            problems.append(f"{label}: status must be REUSE, PARTIAL or GAP, not {row.status}.")
+        elif status == "GAP" and row.answer_id:
+            problems.append(f"{label}: a GAP has no answer, so leave answer_id empty.")
+        elif status != "GAP" and row.answer_id not in answers:
+            problems.append(f"{label}: {status} needs a real answer_id. {row.answer_id or 'None'} is not in the library.")
+    if problems:
+        raise ToolError("Nothing was written. Fix these and send every row again:\n" + "\n".join(problems))
+
+    requirements = [{"ref": str(position), "question": row.question} for position, row in enumerate(rows, start=1)]
+    tender_triage.match_answers(requirements, LIBRARY)
+
+    pack_rows = []
+    for row, check, matched in zip(rows, checks, requirements):
+        status = row.status.strip().upper()
+        answer = answers.get(row.answer_id) if status != "GAP" else None
+        words = bid_pack.count_words(answer["text"]) if answer else 0
+        pack_rows.append({
+            "ref": row.reference,
+            "question": row.question,
+            "pass_fail": bool(row.pass_fail or check["pass_fail"]),
+            "weighting": row.weighting,
+            "word_limit": row.word_limit,
+            "status": status,
+            "answer_id": answer["id"] if answer else "",
+            "answer_title": answer["title"] if answer else "",
+            "answer_text": answer["text"] if answer else "",
+            "answer_words": words,
+            "fit": bid_pack.word_fit(words, row.word_limit),
+            "last_used": answer["last_used"] if answer else "",
+            "team": answer["owner"] if answer else matched["owner"],
+            "note": row.note,
+            "matcher_verdict": matched["status"],
+        })
+
+    summary = bid_pack.score(pack_rows)
+    folder = PACK_FOLDER / Path(file_name).stem
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        bid_pack.write_tracker(pack_rows, summary, file_name, folder / "tracker.xlsx")
+        bid_pack.write_draft(pack_rows, file_name, folder / "draft_response.docx")
+    except ImportError:
+        raise ToolError("A library for writing the pack is missing. Run: pip install -r requirements.txt")
+    except PermissionError:
+        raise ToolError("The pack could not be saved. Close tracker.xlsx and draft_response.docx if they are open, then try again.")
+    return {"folder": str(folder), "files": ["tracker.xlsx", "draft_response.docx"], **summary}
 
 
 if __name__ == "__main__":

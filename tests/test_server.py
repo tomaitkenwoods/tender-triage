@@ -445,5 +445,81 @@ class CheckingCompanyFacts(unittest.TestCase):
         self.assertEqual(facts.amounts_in("no money here"), [])
 
 
+SAMPLE_REQUIREMENTS = [
+    {"reference": "1.1", "fact_id": "F-CERT-01", "needed_until": "2026-11-14",
+     "quote": "Bidders MUST hold current Cyber Essentials Plus certification."},
+    {"reference": "1.2", "fact_id": "F-CERT-02", "needed_until": "2026-11-14",
+     "quote": "Bidders MUST be certified to ISO 27001:2022."},
+    {"reference": "4.1", "fact_id": "F-DATA-01",
+     "quote": "All personal data MUST be processed within the United Kingdom."},
+    {"reference": "5.3",
+     "quote": "State your organisation's current carbon reduction commitments and target net zero date."},
+    {"reference": "", "fact_id": "F-CERT-03",
+     "quote": "Bidders SHOULD hold ISO 14001 certification for environmental management."},
+]
+
+
+class BidPackWithCompanyFacts(unittest.TestCase):
+    """The pack checks the requirements itself and puts each result by its question."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.real_folder = server.PACK_FOLDER
+        server.PACK_FOLDER = cls.folder
+        cls.rows = sample_rows()
+        cls.result = call("build_bid_pack", file_name="sample_itt.md",
+                          rows=cls.rows, requirements=SAMPLE_REQUIREMENTS)
+
+    @classmethod
+    def tearDownClass(cls):
+        server.PACK_FOLDER = cls.real_folder
+        shutil.rmtree(cls.folder)
+
+    def tracker(self):
+        from openpyxl import load_workbook
+        sheet = load_workbook(self.folder / "sample_itt" / "tracker.xlsx")["Tracker"]
+        rows = list(sheet.iter_rows(values_only=True))
+        return [dict(zip(rows[0], row)) for row in rows[1:]]
+
+    def test_lists_fact_problems_worst_first(self):
+        problems = [(item["ref"], item["outcome"]) for item in self.result["company_fact_problems"]]
+        self.assertEqual(problems, [("4.1", "FAILS"), ("", "FAILS"), ("1.1", "EXPIRES"), ("5.3", "NO_RECORD")])
+
+    def test_a_failed_fact_puts_a_pass_fail_question_at_risk_even_with_an_answer(self):
+        row = next(row for row in self.rows if row["reference"] == "1.1")
+        self.assertEqual(row["status"], "REUSE")
+        at_risk = {item["ref"]: item["fact_check"] for item in self.result["pass_fail_at_risk"]}
+        self.assertEqual(at_risk["1.1"], "EXPIRES")
+
+    def test_tracker_shows_each_fact_check_beside_its_question(self):
+        by_reference = {row["Ref"]: row for row in self.tracker()}
+        self.assertEqual(by_reference["1.1"]["Fact check"], "EXPIRES")
+        self.assertEqual(by_reference["1.2"]["Fact check"], "MEETS")
+        self.assertEqual(by_reference["4.1"]["Fact check"], "FAILS")
+        self.assertIn("Ireland", by_reference["4.1"]["Fact detail"])
+        self.assertIsNone(by_reference["2.1"]["Fact check"])
+
+    def test_draft_copies_the_fact_on_record_under_the_question(self):
+        from docx import Document
+        text = "\n".join(p.text for p in Document(self.folder / "sample_itt" / "draft_response.docx").paragraphs)
+        self.assertIn("Company facts (MEETS): ISO 27001:2022", text)
+        self.assertIn("SAMPLE-27001-0001", text)
+
+    def test_refuses_the_whole_pack_if_a_requirement_is_not_in_the_document(self):
+        invented = SAMPLE_REQUIREMENTS + [{
+            "reference": "9.9", "fact_id": "F-INS-01", "amount": 10000000,
+            "quote": "Bidders MUST hold public liability insurance of at least £10 million.",
+        }]
+        with self.assertRaises(ToolError) as error:
+            call("build_bid_pack", file_name="sample_itt.md", rows=self.rows, requirements=invented)
+        self.assertIn("Nothing was written", str(error.exception))
+        self.assertIn("9.9", str(error.exception))
+
+    def test_without_requirements_the_pack_has_no_fact_problems(self):
+        result = call("build_bid_pack", file_name="sample_itt.md", rows=self.rows)
+        self.assertEqual(result["company_fact_problems"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 """
-Checks on the five MCP tools in server.py. Run from the repository root:
+Checks on the eight MCP tools in server.py. Run from the repository root:
 
     python -m unittest discover tests
 
@@ -38,6 +38,30 @@ def call(tool, **arguments):
     return asyncio.run(run())
 
 
+def sample_rows():
+    """One bid pack row per sample question, judged the way the word matcher does."""
+    rows = []
+    for line in (ROOT / "sample_itt.md").read_text(encoding="utf-8").splitlines():
+        reference, _, rest = line.partition(" ")
+        if not (reference.count(".") == 1 and reference.replace(".", "").isdigit()):
+            continue
+        question, _, bracket = rest.strip().rpartition(" (")
+        row = {"reference": reference, "question": question}
+        for part in bracket.rstrip(")").split(","):
+            words = part.split()
+            if part.strip().startswith("Weighted"):
+                row["weighting"] = int(words[1].rstrip("%"))
+            if part.strip().startswith("max"):
+                row["word_limit"] = int(words[1])
+        rows.append(row)
+    verdicts = call("match_questions", questions=[row["question"] for row in rows])
+    for row, verdict in zip(rows, verdicts):
+        row["status"] = verdict["verdict"]
+        if verdict["answer_id"]:
+            row["answer_id"] = verdict["answer_id"]
+    return rows
+
+
 def sample_questions():
     """The 35 questions in the sample tender, without their reference numbers."""
     questions = []
@@ -65,13 +89,13 @@ defined by IR35?
 
 
 class ToolList(unittest.TestCase):
-    def test_server_offers_exactly_five_tools(self):
+    def test_server_offers_exactly_eight_tools(self):
         async def names():
             async with Client(server.mcp) as client:
                 return sorted(tool.name for tool in await client.list_tools())
         self.assertEqual(asyncio.run(names()), [
-            "get_answer", "list_answers", "match_questions",
-            "read_tender", "verify_questions",
+            "build_bid_pack", "check_requirements", "get_answer", "list_answers",
+            "list_facts", "match_questions", "read_tender", "verify_questions",
         ])
 
 
@@ -219,6 +243,206 @@ class VerifyingAwkwardDocuments(unittest.TestCase):
         with self.assertRaises(ToolError) as error:
             call("read_tender", file_name="prices.xlsx")
         self.assertIn("not a supported type", str(error.exception))
+
+
+class BuildingTheBidPack(unittest.TestCase):
+    """The pack is written to a temporary folder, never into the project."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        cls.real_folder = server.PACK_FOLDER
+        server.PACK_FOLDER = cls.folder
+        cls.rows = sample_rows()
+        cls.result = call("build_bid_pack", file_name="sample_itt.md", rows=cls.rows)
+
+    @classmethod
+    def tearDownClass(cls):
+        server.PACK_FOLDER = cls.real_folder
+        shutil.rmtree(cls.folder)
+
+    def build(self, rows):
+        return call("build_bid_pack", file_name="sample_itt.md", rows=rows)
+
+    def changed(self, position, **changes):
+        rows = [dict(row) for row in self.rows]
+        rows[position].update(changes)
+        return rows
+
+    def test_writes_both_files(self):
+        pack = self.folder / "sample_itt"
+        self.assertTrue((pack / "tracker.xlsx").is_file())
+        self.assertTrue((pack / "draft_response.docx").is_file())
+
+    def test_adds_up_the_marks(self):
+        self.assertEqual(self.result["questions"], 35)
+        self.assertEqual(self.result["marks_with_a_weighting"], 100)
+        covered = sum(row["weighting"] for row in self.rows
+                      if row["status"] == "REUSE" and "weighting" in row)
+        self.assertEqual(self.result["marks_covered_by_approved_answers"], covered)
+        self.assertEqual(self.result["warnings"], [])
+
+    def test_reads_pass_fail_from_the_document_even_if_the_row_omits_it(self):
+        self.assertEqual(self.result["pass_fail_questions"], 10)
+
+    def test_lists_pass_fail_questions_that_are_not_covered(self):
+        at_risk = {item["ref"] for item in self.result["pass_fail_at_risk"]}
+        expected = {row["reference"] for row in self.rows
+                    if "weighting" not in row and row["status"] != "REUSE"}
+        self.assertEqual(at_risk, expected)
+
+    def test_tracker_has_one_row_per_question_in_document_order(self):
+        from openpyxl import load_workbook
+        sheet = load_workbook(self.folder / "sample_itt" / "tracker.xlsx")["Tracker"]
+        references = [row[0] for row in sheet.iter_rows(min_row=2, values_only=True)]
+        self.assertEqual(references, [row["reference"] for row in self.rows])
+
+    def test_draft_pastes_approved_answers_word_for_word(self):
+        from docx import Document
+        paragraphs = {p.text for p in Document(self.folder / "sample_itt" / "draft_response.docx").paragraphs}
+        used = {row["answer_id"] for row in self.rows if row.get("answer_id")}
+        for answer in server.LIBRARY["answers"]:
+            if answer["id"] in used:
+                self.assertIn(answer["text"], paragraphs)
+
+    def test_same_rows_give_the_same_result(self):
+        self.assertEqual(self.build(self.rows), self.result)
+
+    def test_flags_an_answer_longer_than_the_word_limit(self):
+        position = next(i for i, row in enumerate(self.rows) if row.get("answer_id"))
+        result = self.build(self.changed(position, word_limit=5))
+        self.assertTrue(any("over the word limit" in warning for warning in result["warnings"]))
+
+    def test_warns_when_weightings_do_not_add_up_to_100(self):
+        position = next(i for i, row in enumerate(self.rows) if "weighting" in row)
+        result = self.build(self.changed(position, weighting=50))
+        self.assertTrue(any("not 100%" in warning for warning in result["warnings"]))
+
+    def test_refuses_rows_it_cannot_stand_behind_and_names_each_one(self):
+        rows = [dict(row) for row in self.rows[:4]]
+        rows[0]["question"] = "Describe your plan for delivering social value in the local area"
+        rows[1].update(status="REUSE", answer_id="A-SEC-99")
+        rows[2].update(status="GAP", answer_id="A-SEC-01")
+        rows[3]["status"] = "COVERED"
+        with self.assertRaises(ToolError) as error:
+            self.build(rows)
+        message = str(error.exception)
+        self.assertIn("Nothing was written", message)
+        for reference in ("1.1", "1.2", "1.3", "1.4"):
+            self.assertIn(reference + ":", message)
+
+    def test_refuses_no_rows_and_files_outside_the_tenders_folder(self):
+        with self.assertRaises(ToolError):
+            self.build([])
+        with self.assertRaises(ToolError):
+            call("build_bid_pack", file_name="../server.py", rows=self.rows[:1])
+
+
+FACTS_TENDER = """Invitation to tender
+
+Submission deadline: 14 November 2026.
+
+1.1 Bidders MUST hold current Cyber Essentials Plus certification. (Pass/Fail)
+1.2 Bidders MUST be certified to ISO 27001:2022. (Pass/Fail)
+1.3 Bidders MUST hold public liability insurance of at least £10 million. (Pass/Fail)
+1.4 Bidders MUST hold professional indemnity insurance with a minimum indemnity level of £1,000,000.00 (one million pounds). (Pass/Fail)
+1.5 All personal data MUST be processed within the United Kingdom. (Pass/Fail)
+1.6 State your target net zero date. (Pass/Fail)
+"""
+
+
+class CheckingCompanyFacts(unittest.TestCase):
+    """The sample facts file is made up so that each outcome can be tested."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.folder = Path(tempfile.mkdtemp())
+        (cls.folder / "facts.md").write_text(FACTS_TENDER, encoding="utf-8")
+        cls.real_folder = server.TENDER_FOLDER
+        server.TENDER_FOLDER = cls.folder
+
+    @classmethod
+    def tearDownClass(cls):
+        server.TENDER_FOLDER = cls.real_folder
+        shutil.rmtree(cls.folder)
+
+    def check(self, **requirement):
+        return call("check_requirements", file_name="facts.md", requirements=[requirement])[0]
+
+    def test_list_facts_gives_every_fact_on_record(self):
+        facts_on_record = call("list_facts")
+        self.assertEqual(len(facts_on_record), len(server.FACTS["facts"]))
+        self.assertIn("F-INS-01", [fact["id"] for fact in facts_on_record])
+
+    def test_meets_when_the_fact_is_held_and_in_date(self):
+        result = self.check(quote="Bidders MUST be certified to ISO 27001:2022.",
+                            fact_id="F-CERT-02", needed_until="2026-11-14")
+        self.assertEqual(result["outcome"], "MEETS")
+        self.assertIn("SAMPLE-27001-0001", result["fact"]["detail"])
+        self.assertIs(result["pass_fail"], True)
+
+    def test_expires_when_the_certificate_runs_out_before_the_date_needed(self):
+        result = self.check(quote="Bidders MUST hold current Cyber Essentials Plus certification.",
+                            fact_id="F-CERT-01", needed_until="2026-11-14")
+        self.assertEqual(result["outcome"], "EXPIRES")
+        self.assertIn("31 October 2026", result["detail"])
+
+    def test_fails_when_the_amount_on_record_is_too_low(self):
+        result = self.check(quote="Bidders MUST hold public liability insurance of at least £10 million.",
+                            fact_id="F-INS-01", amount=10000000)
+        self.assertEqual(result["outcome"], "FAILS")
+        self.assertIn("Short by £5,000,000", result["detail"])
+
+    def test_meets_when_the_amount_on_record_is_enough(self):
+        result = self.check(quote="minimum indemnity level of £1,000,000.00 (one million pounds)",
+                            fact_id="F-INS-03", amount=1000000)
+        self.assertEqual(result["outcome"], "MEETS")
+
+    def test_fails_when_the_fact_is_on_record_as_not_held(self):
+        result = self.check(quote="All personal data MUST be processed within the United Kingdom.",
+                            fact_id="F-DATA-01")
+        self.assertEqual(result["outcome"], "FAILS")
+        self.assertIn("Ireland", result["detail"])
+
+    def test_no_record_when_no_fact_fits(self):
+        result = self.check(quote="State your target net zero date.")
+        self.assertEqual(result["outcome"], "NO_RECORD")
+
+    def test_will_not_compare_an_amount_that_is_not_in_the_wording(self):
+        result = self.check(quote="minimum indemnity level of £1,000,000.00 (one million pounds)",
+                            fact_id="F-INS-03", amount=2000000)
+        self.assertEqual(result["outcome"], "CHECK")
+        self.assertIn("£1,000,000", result["detail"])
+
+    def test_rejects_a_requirement_that_is_not_in_the_document(self):
+        result = self.check(quote="Bidders MUST hold employers liability insurance of £20 million.",
+                            fact_id="F-INS-02", amount=20000000)
+        self.assertEqual(result["outcome"], "NOT_IN_DOCUMENT")
+
+    def test_worst_outcomes_come_first(self):
+        results = call("check_requirements", file_name="facts.md", requirements=[
+            {"quote": "Bidders MUST be certified to ISO 27001:2022.", "fact_id": "F-CERT-02"},
+            {"quote": "State your target net zero date."},
+            {"quote": "All personal data MUST be processed within the United Kingdom.", "fact_id": "F-DATA-01"},
+        ])
+        self.assertEqual([item["outcome"] for item in results], ["FAILS", "NO_RECORD", "MEETS"])
+
+    def test_refuses_an_unknown_fact_a_bad_date_and_an_empty_list(self):
+        quote = "Bidders MUST be certified to ISO 27001:2022."
+        with self.assertRaises(ToolError) as error:
+            self.check(quote=quote, fact_id="F-NOPE")
+        self.assertIn("F-CERT-01", str(error.exception))
+        with self.assertRaises(ToolError):
+            self.check(quote=quote, fact_id="F-CERT-02", needed_until="14 Nov 2026")
+        with self.assertRaises(ToolError):
+            call("check_requirements", file_name="facts.md", requirements=[])
+
+    def test_reads_amounts_however_they_are_written(self):
+        import facts
+        self.assertEqual(facts.amounts_in("£5,000,000.00 (five million pounds)"), [5000000])
+        self.assertEqual(facts.amounts_in("at least £5 million, turnover of £36M, fee of £2,000 plus VAT"),
+                         [5000000, 36000000, 2000])
+        self.assertEqual(facts.amounts_in("no money here"), [])
 
 
 if __name__ == "__main__":
